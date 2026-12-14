@@ -1,6 +1,6 @@
 package com.gainzgoblin.whatboxextractor
 
-enum class ArchiveKind { ZIP, RAR, SEVEN_ZIP }
+enum class ArchiveKind { ZIP, RAR, SEVEN_ZIP, ISO }
 
 object Archives {
     private val partRegex = Regex("""^(.*)\.part(\d+)\.rar$""", RegexOption.IGNORE_CASE)
@@ -11,6 +11,7 @@ object Archives {
             n.endsWith(".zip") -> ArchiveKind.ZIP
             n.endsWith(".7z") || n.endsWith(".7z.001") -> ArchiveKind.SEVEN_ZIP
             n.endsWith(".rar") -> if (isLaterPart(name)) null else ArchiveKind.RAR
+            n.endsWith(".iso") -> ArchiveKind.ISO
             else -> null
         }
     }
@@ -65,7 +66,8 @@ object Archives {
             l("F=${shQuote(name)}")
             l("[ -f \"\$F\" ] || { echo \"File not found: \$F\"; exit 1; }")
             l("SRC=\"\$F\"")
-            if (intoFolder) {
+            // Disc images always go into their own folder; they can contain hundreds of files.
+            if (intoFolder || kind == ArchiveKind.ISO) {
                 val out = stem(name)
                 l("mkdir -p ${shQuote(out)} || exit 1")
                 l("cd ${shQuote(out)} || exit 1")
@@ -127,6 +129,12 @@ object Archives {
             Tool("7zz", "7zz x -y -bsp1 \"\$SRC\"", true),
             Tool("unar", "unar -f -D \"\$SRC\"", false),
             Tool("bsdtar", "bsdtar -xvf \"\$SRC\"", false),
+        )
+        ArchiveKind.ISO -> listOf(
+            Tool("7z", "7z x -y -bsp1 \"\$SRC\"", true),
+            Tool("7zz", "7zz x -y -bsp1 \"\$SRC\"", true),
+            Tool("bsdtar", "bsdtar -xvf \"\$SRC\"", false),
+            Tool("xorriso", "xorriso -osirrox on -indev \"\$SRC\" -extract / .", false),
         )
         ArchiveKind.SEVEN_ZIP -> listOf(
             Tool("7z", "7z x -y -bsp1 \"\$SRC\"", true),

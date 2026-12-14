@@ -64,6 +64,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var moving by mutableStateOf(false)
         private set
+    /** Small "Rename / Delete" box for a tapped non-archive file. */
+    var fileOptions by mutableStateOf<RemoteFile?>(null)
+    var renaming by mutableStateOf<RemoteFile?>(null)
+    var renameBusy by mutableStateOf(false)
+        private set
     var job by mutableStateOf<JobState?>(null)
         private set
     var update by mutableStateOf<UpdateInfo?>(null)
@@ -125,7 +130,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             f.isDir -> load(f.path)
             selected.isNotEmpty() -> toggleSelect(f)
             Archives.kind(f.name) != null -> confirm = listOf(f)
-            else -> requestDelete(listOf(f))
+            else -> fileOptions = f
         }
     }
 
@@ -325,6 +330,90 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 moving = false
                 if (path == dest) load(dest)
             }
+        }
+    }
+
+    fun renameItem(f: RemoteFile, raw: String) {
+        val newName = raw.trim()
+        when {
+            newName.isEmpty() -> { message = "Enter a name."; return }
+            newName.contains('/') || newName == "." || newName == ".." -> { message = "Names can't contain \"/\"."; return }
+            newName == f.name -> { renaming = null; return }
+        }
+        val dir = parentOf(f.path)
+        if (dir == path && files.any { it.name == newName }) {
+            message = "\"$newName\" already exists here."
+            return
+        }
+        val dest = SshClient.joinPath(dir, newName)
+        val cfg = config
+        viewModelScope.launch {
+            renameBusy = true
+            try {
+                val torrents = findTorrents(cfg, listOf(f.path))
+                val q = shQuote(dest)
+                val r = ssh.exec(cfg, "if [ -e $q ] || [ -L $q ]; then echo EXISTS; exit 3; fi; mv -n -- ${shQuote(f.path)} $q")
+                if (r.out.contains("EXISTS")) throw IllegalStateException("\"$newName\" already exists here.")
+                if (r.code != 0) throw IllegalStateException(r.err.trim().ifBlank { "mv failed (code ${r.code})" })
+
+                val mapPath: (String) -> String? = { old ->
+                    if (old == f.path || old.startsWith(f.path + "/")) dest + old.removePrefix(f.path) else null
+                }
+                val note = relocateTorrents(cfg, torrents, mapPath)
+                val updatedFavs = favorites.map { mapPath(it) ?: it }
+                if (updatedFavs != favorites) {
+                    favorites = updatedFavs
+                    prefs.favorites = updatedFavs
+                }
+                selected = selected - f.path
+                renaming = null
+                message = "Renamed to $newName$note"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "Rename failed: ${friendlyError(e)}"
+            } finally {
+                renameBusy = false
+                if (path == dir) load(dir)
+            }
+        }
+    }
+
+    /** Torrents in rTorrent whose data is (or is inside) these paths. Empty if rTorrent can't be reached. */
+    private suspend fun findTorrents(cfg: ServerConfig, paths: List<String>): List<TorrentMatch> {
+        return try {
+            val home = ssh.home
+            ssh.exec(cfg, "mkdir -p ${shQuote(home.trimEnd('/') + "/.whatbox-extractor")}")
+            ssh.writeFile(cfg, Torrents.helperPath(home), Torrents.HELPER_SCRIPT)
+            val r = ssh.exec(cfg, Torrents.findCommand(home, paths))
+            Torrents.parse(r.out, r.err)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Points rTorrent at the new location of moved/renamed data. Returns a note for the message. */
+    private suspend fun relocateTorrents(
+        cfg: ServerConfig,
+        torrents: List<TorrentMatch>,
+        newPathFor: (String) -> String?,
+    ): String {
+        val moves = torrents.mapNotNull { t -> newPathFor(t.path)?.let { t.hash to it } }
+        if (moves.isEmpty()) return ""
+        return try {
+            val r = ssh.exec(cfg, Torrents.relocateCommand(ssh.home, moves))
+            val res = Torrents.parse(r.out, r.err)
+            val skipped = res.count { it.name == "SKIPPED" }
+            buildString {
+                if (res.size - skipped > 0) append(" (rTorrent updated to keep seeding)")
+                if (skipped > 0) append(" (rTorrent can't seed a renamed single file, so that torrent will stop seeding)")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            " (couldn't update rTorrent: ${e.message})"
         }
     }
 

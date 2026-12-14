@@ -1,6 +1,6 @@
 # Whatbox Extractor
 
-A small Android app for browsing the folders on a Whatbox seedbox and extracting `.zip`, `.rar` and `.7z` archives with one tap, right next to the archive.
+A small Android app for browsing the folders on a Whatbox seedbox and extracting `.zip`, `.rar`, `.7z` and `.iso` files with one tap, right next to the archive.
 
 ## Install
 Download the latest `WhatboxExtractor-*.apk` from [Releases](../../releases/latest) on your phone and open it. (Allow "install unknown apps" for your browser the first time.)

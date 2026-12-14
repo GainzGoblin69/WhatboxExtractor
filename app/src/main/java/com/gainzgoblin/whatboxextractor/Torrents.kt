@@ -170,6 +170,12 @@ def relocate(sock, args):
                 pass
         if multi:
             call(sock, "d.directory_base.set", h, new_path)
+        elif os.path.basename(new_path) != call(sock, "d.name", h):
+            # rTorrent can't follow a single-file torrent whose file was renamed.
+            if active:
+                call(sock, "d.start", h)
+            done.append({"hash": h, "name": "SKIPPED", "path": new_path})
+            continue
         else:
             call(sock, "d.directory.set", h, os.path.dirname(new_path))
         if active:

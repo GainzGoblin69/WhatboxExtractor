@@ -34,6 +34,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Settings
@@ -80,6 +81,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -130,6 +133,8 @@ fun App(vm: MainViewModel = viewModel()) {
 
     vm.confirm?.let { ExtractDialog(vm, it) }
     vm.pendingDelete?.let { DeleteDialog(vm, it) }
+    vm.fileOptions?.let { FileOptionsDialog(vm, it) }
+    vm.renaming?.let { RenameDialog(vm, it) }
     if (vm.showExtractOptions) ExtractOptionsDialog(vm)
     if (vm.showNewFolder) NewFolderDialog(vm)
     vm.job?.let { if (!it.hidden) JobDialog(vm, it) }
@@ -240,6 +245,7 @@ fun FileRow(
     val kind = if (f.isDir) null else Archives.kind(f.name)
     val icon = when {
         f.isDir -> "📁"
+        kind == ArchiveKind.ISO -> "💿"
         kind != null -> "🗜️"
         else -> "📄"
     }
@@ -248,7 +254,7 @@ fun FileRow(
         f.isDir -> "Folder"
         selecting -> formatSize(f.size)
         kind != null -> "${formatSize(f.size)} · tap to extract"
-        else -> "${formatSize(f.size)} · tap to delete"
+        else -> "${formatSize(f.size)} · tap for options"
     }
     ListItem(
         headlineContent = {
@@ -311,10 +317,13 @@ fun SelectionBottomBar(vm: MainViewModel) {
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = { vm.deleteSelected() }, enabled = !vm.moving) {
-                    Icon(Icons.Filled.Delete, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Delete")
+                IconButton(onClick = { vm.deleteSelected() }, enabled = !vm.moving) {
+                    Icon(Icons.Filled.Delete, "Delete selected")
+                }
+                if (sel.size == 1) {
+                    IconButton(onClick = { vm.renaming = sel[0] }, enabled = !vm.moving) {
+                        Icon(Icons.Filled.Edit, "Rename")
+                    }
                 }
                 if (extractable) {
                     OutlinedButton(onClick = { vm.extractSelected() }, enabled = !vm.moving) { Text("Extract") }
@@ -577,36 +586,128 @@ fun NewFolderDialog(vm: MainViewModel) {
 @Composable
 fun ExtractDialog(vm: MainViewModel, list: List<RemoteFile>) {
     val single = list.singleOrNull()
+    val isos = list.count { Archives.kind(it.name) == ArchiveKind.ISO }
+    val allIso = isos == list.size
     AlertDialog(
         onDismissRequest = { vm.confirm = null },
-        title = { Text(if (single != null) "Extract archive?" else "Extract ${list.size} archives?") },
+        title = {
+            Text(
+                when {
+                    single != null && allIso -> "Extract disc image?"
+                    single != null -> "Extract archive?"
+                    else -> "Extract ${list.size} archives?"
+                },
+            )
+        },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 list.take(6).forEach { Text(it.name, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                 if (list.size > 6) Text("…and ${list.size - 6} more")
-                Spacer(Modifier.size(4.dp))
+                if (isos > 0) {
+                    Spacer(Modifier.size(8.dp))
+                    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = MaterialTheme.shapes.small) {
+                        Text(
+                            "Heads up: emulators for PS2, PSP, GameCube, Wii and similar load game .iso files as they are. " +
+                                "Extracting one gives loose files most emulators can't run. It's mainly useful for PC discs " +
+                                "or pulling out specific files. Disc images always extract into their own folder.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(8.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.size(6.dp))
                 Text(
                     "Extraction runs on your Whatbox, so it keeps going even if you close the app.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Spacer(Modifier.size(8.dp))
-                val folderLabel = if (single != null) "Put files in a new folder \"${Archives.stem(single.name)}\""
-                else "Put each archive's files in its own new folder"
-                CheckRow(folderLabel, vm.intoFolder) { vm.intoFolder = it }
-                CheckRow("Delete the archive after it extracts successfully", vm.deleteAfter) { vm.deleteAfter = it }
+                if (!allIso) {
+                    val folderLabel = if (single != null) "Put files in a new folder \"${Archives.stem(single.name)}\""
+                    else "Put each archive's files in its own new folder"
+                    CheckRow(folderLabel, vm.intoFolder) { vm.intoFolder = it }
+                }
+                CheckRow(
+                    if (allIso) "Delete the disc image after it extracts successfully" else "Delete the archive after it extracts successfully",
+                    vm.deleteAfter,
+                ) { vm.deleteAfter = it }
+                if (single != null) {
+                    Spacer(Modifier.size(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            vm.confirm = null
+                            vm.renaming = single
+                        }) { Text("Rename") }
+                        OutlinedButton(onClick = {
+                            vm.confirm = null
+                            vm.requestDelete(list)
+                        }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                    }
+                }
             }
         },
         confirmButton = { Button(onClick = { vm.startExtract(list) }) { Text("Extract") } },
-        dismissButton = {
+        dismissButton = { TextButton(onClick = { vm.confirm = null }) { Text("Cancel") } },
+    )
+}
+
+@Composable
+fun FileOptionsDialog(vm: MainViewModel, f: RemoteFile) {
+    AlertDialog(
+        onDismissRequest = { vm.fileOptions = null },
+        title = { Text(f.name, maxLines = 3, overflow = TextOverflow.Ellipsis) },
+        text = { Text(formatSize(f.size)) },
+        confirmButton = {
             Row {
-                if (single != null) {
-                    TextButton(onClick = {
-                        vm.confirm = null
-                        vm.requestDelete(list)
-                    }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
-                }
-                TextButton(onClick = { vm.confirm = null }) { Text("Cancel") }
+                TextButton(onClick = {
+                    vm.fileOptions = null
+                    vm.renaming = f
+                }) { Text("Rename") }
+                TextButton(onClick = {
+                    vm.fileOptions = null
+                    vm.requestDelete(listOf(f))
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
             }
+        },
+        dismissButton = { TextButton(onClick = { vm.fileOptions = null }) { Text("Cancel") } },
+    )
+}
+
+@Composable
+fun RenameDialog(vm: MainViewModel, f: RemoteFile) {
+    // Pre-select the name without its extension so it's quick to retype.
+    val stemEnd = if (f.isDir || !f.name.contains('.') || f.name.startsWith('.')) f.name.length
+    else f.name.lastIndexOf('.')
+    var field by remember(f.path) { mutableStateOf(TextFieldValue(f.name, TextRange(0, stemEnd))) }
+    AlertDialog(
+        onDismissRequest = { if (!vm.renameBusy) vm.renaming = null },
+        title = { Text(if (f.isDir) "Rename folder" else "Rename file") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = field,
+                    onValueChange = { field = it },
+                    label = { Text("New name") },
+                    singleLine = true,
+                    enabled = !vm.renameBusy,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { vm.renameItem(f, field.text) }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (vm.renameBusy) {
+                    Spacer(Modifier.size(8.dp))
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { vm.renameItem(f, field.text) },
+                enabled = !vm.renameBusy && field.text.isNotBlank() && field.text.trim() != f.name,
+            ) { Text("Rename") }
+        },
+        dismissButton = {
+            TextButton(onClick = { vm.renaming = null }, enabled = !vm.renameBusy) { Text("Cancel") }
         },
     )
 }
