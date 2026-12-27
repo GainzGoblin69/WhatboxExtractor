@@ -141,6 +141,7 @@ fun App(vm: MainViewModel = viewModel()) {
     vm.pendingDelete?.let { DeleteDialog(vm, it) }
     vm.fileOptions?.let { FileOptionsDialog(vm, it) }
     vm.renaming?.let { RenameDialog(vm, it) }
+    vm.pendingMove?.let { MoveDialog(vm, it) }
     if (vm.showExtractOptions) ExtractOptionsDialog(vm)
     if (vm.showNewFolder) NewFolderDialog(vm)
     vm.job?.let { if (!it.hidden) JobDialog(vm, it) }
@@ -671,6 +672,60 @@ fun ExtractDialog(vm: MainViewModel, list: List<RemoteFile>) {
         },
         confirmButton = { Button(onClick = { vm.startExtract(list) }) { Text("Extract") } },
         dismissButton = { TextButton(onClick = { vm.confirm = null }) { Text("Cancel") } },
+    )
+}
+
+/** Shown before a move when rTorrent is involved (or couldn't be checked). */
+@Composable
+fun MoveDialog(vm: MainViewModel, m: PendingMove) {
+    val whole = m.lookup.whole
+    val inside = m.lookup.inside
+    val small = MaterialTheme.typography.bodySmall
+    AlertDialog(
+        onDismissRequest = { vm.cancelMove() },
+        title = { Text(if (whole.isNotEmpty()) "Update path in ruTorrent?" else "Move anyway?") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(if (m.items.size == 1) m.items[0].name else "${m.items.size} items", fontWeight = FontWeight.SemiBold)
+                Text("Moving to: ${m.dest}", style = small)
+                if (whole.isNotEmpty()) {
+                    Text(if (whole.size == 1) "This torrent uses these files:" else "${whole.size} torrents use these files:")
+                    whole.take(4).forEach { Text("🧲 " + it.name, style = small, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                    if (whole.size > 4) Text("…and ${whole.size - 4} more", style = small)
+                    Text("Without the update, ruTorrent can't find the files and stops seeding them.", style = small)
+                }
+                if (inside.isNotEmpty()) {
+                    Text(
+                        "Part of a bigger torrent (${inside.first().name}). ruTorrent can't follow single files moved out of it, " +
+                            "so it will see them as missing.",
+                        style = small,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                m.lookupError?.let {
+                    Text(
+                        "Couldn't check rTorrent: $it\nIf this is a torrent download, its path won't be updated.",
+                        style = small,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (whole.isNotEmpty()) {
+                Button(onClick = { vm.runMove(m, updateTorrents = true) }) { Text("Move & update") }
+            } else {
+                Button(onClick = { vm.runMove(m, updateTorrents = false) }) { Text("Move") }
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { vm.cancelMove() }) { Text("Cancel") }
+                if (whole.isNotEmpty()) {
+                    TextButton(onClick = { vm.runMove(m, updateTorrents = false) }) { Text("Move only") }
+                }
+            }
+        },
     )
 }
 

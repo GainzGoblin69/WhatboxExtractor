@@ -26,6 +26,15 @@ data class JobState(
     val hidden: Boolean = false,
 )
 
+/** A move waiting for the user's answer about rTorrent. */
+data class PendingMove(
+    val items: List<RemoteFile>,
+    val dest: String,
+    val skipped: Int,
+    val lookup: TorrentLookup,
+    val lookupError: String?,
+)
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = Prefs(app)
     private val ssh = SshClient(app)
@@ -63,6 +72,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var selected by mutableStateOf<Map<String, RemoteFile>>(emptyMap())
         private set
     var moving by mutableStateOf(false)
+        private set
+    var pendingMove by mutableStateOf<PendingMove?>(null)
         private set
     /** Small "Rename / Delete" box for a tapped non-archive file. */
     var fileOptions by mutableStateOf<RemoteFile?>(null)
@@ -271,40 +282,50 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val cfg = config
         viewModelScope.launch {
             moving = true
+            var lookup = TorrentLookup(emptyList(), emptyList())
+            var lookupError: String? = null
             try {
-                // Find torrents seeding these files so rTorrent can be pointed at the new location.
-                val home = ssh.home
-                var torrents: List<TorrentMatch> = emptyList()
-                try {
-                    ssh.exec(cfg, "mkdir -p ${shQuote(home.trimEnd('/') + "/.whatbox-extractor")}")
-                    ssh.writeFile(cfg, Torrents.helperPath(home), Torrents.HELPER_SCRIPT)
-                    val r = ssh.exec(cfg, Torrents.findCommand(home, items.map { it.path }))
-                    torrents = Torrents.parse(r.out, r.err)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                }
+                lookup = lookupTorrents(cfg, items.map { it.path })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lookupError = friendlyError(e)
+            } finally {
+                moving = false
+            }
+            val plan = PendingMove(items, dest, conflicts.size, lookup, lookupError)
+            if (lookup.whole.isEmpty() && lookup.inside.isEmpty() && lookupError == null) {
+                runMove(plan, updateTorrents = false)
+            } else {
+                pendingMove = plan
+            }
+        }
+    }
 
+    fun cancelMove() {
+        pendingMove = null
+    }
+
+    fun runMove(plan: PendingMove, updateTorrents: Boolean) {
+        if (moving) return
+        pendingMove = null
+        val items = plan.items
+        val dest = plan.dest
+        val cfg = config
+        viewModelScope.launch {
+            moving = true
+            try {
                 val cmd = "mv -n -- " + items.joinToString(" ") { shQuote(it.path) } + " " + shQuote(dest.trimEnd('/') + "/")
                 val r = ssh.exec(cfg, cmd)
                 if (r.code != 0) throw IllegalStateException(r.err.trim().ifBlank { "mv failed (code ${r.code})" })
 
-                var torrentNote = ""
-                val moves = torrents.mapNotNull { t ->
-                    val item = items.firstOrNull { t.path == it.path || t.path.startsWith(it.path + "/") }
-                        ?: return@mapNotNull null
-                    t.hash to (dest.trimEnd('/') + "/" + item.name + t.path.removePrefix(item.path))
-                }
-                if (moves.isNotEmpty()) {
-                    try {
-                        val rr = ssh.exec(cfg, Torrents.relocateCommand(home, moves))
-                        Torrents.parse(rr.out, rr.err)
-                        torrentNote = if (moves.size == 1) " (rTorrent updated to keep seeding)" else " (${moves.size} torrents updated to keep seeding)"
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        torrentNote = " (couldn't update rTorrent: ${e.message})"
+                val torrentNote = when {
+                    updateTorrents -> relocateTorrents(cfg, plan.lookup.whole) { old ->
+                        items.firstOrNull { old == it.path || old.startsWith(it.path + "/") }
+                            ?.let { dest.trimEnd('/') + "/" + it.name + old.removePrefix(it.path) }
                     }
+                    plan.lookup.whole.isNotEmpty() -> " (rTorrent not changed)"
+                    else -> ""
                 }
 
                 // Keep favorites pointing at moved folders.
@@ -320,7 +341,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
                 selected = selected - items.map { it.path }.toSet()
                 val moved = if (items.size == 1) "Moved ${items[0].name}" else "Moved ${items.size} items"
-                val skipped = if (conflicts.isEmpty()) "" else ", skipped ${conflicts.size} (name already here)"
+                val skipped = if (plan.skipped == 0) "" else ", skipped ${plan.skipped} (name already here)"
                 message = moved + skipped + torrentNote
             } catch (e: CancellationException) {
                 throw e
@@ -350,7 +371,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             renameBusy = true
             try {
-                val torrents = findTorrents(cfg, listOf(f.path))
+                var checkNote = ""
+                val torrents = try {
+                    lookupTorrents(cfg, listOf(f.path)).whole
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    checkNote = " (couldn't check rTorrent: ${friendlyError(e)})"
+                    emptyList()
+                }
                 val q = shQuote(dest)
                 val r = ssh.exec(cfg, "if [ -e $q ] || [ -L $q ]; then echo EXISTS; exit 3; fi; mv -n -- ${shQuote(f.path)} $q")
                 if (r.out.contains("EXISTS")) throw IllegalStateException("\"$newName\" already exists here.")
@@ -359,7 +388,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val mapPath: (String) -> String? = { old ->
                     if (old == f.path || old.startsWith(f.path + "/")) dest + old.removePrefix(f.path) else null
                 }
-                val note = relocateTorrents(cfg, torrents, mapPath)
+                val note = checkNote + relocateTorrents(cfg, torrents, mapPath)
                 val updatedFavs = favorites.map { mapPath(it) ?: it }
                 if (updatedFavs != favorites) {
                     favorites = updatedFavs
@@ -379,19 +408,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Torrents in rTorrent whose data is (or is inside) these paths. Empty if rTorrent can't be reached. */
-    private suspend fun findTorrents(cfg: ServerConfig, paths: List<String>): List<TorrentMatch> {
-        return try {
-            val home = ssh.home
-            ssh.exec(cfg, "mkdir -p ${shQuote(home.trimEnd('/') + "/.whatbox-extractor")}")
-            ssh.writeFile(cfg, Torrents.helperPath(home), Torrents.HELPER_SCRIPT)
-            val r = ssh.exec(cfg, Torrents.findCommand(home, paths))
-            Torrents.parse(r.out, r.err)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            emptyList()
-        }
+    private suspend fun lookupTorrents(cfg: ServerConfig, paths: List<String>): TorrentLookup {
+        val home = ssh.home
+        ssh.exec(cfg, "mkdir -p ${shQuote(home.trimEnd('/') + "/.whatbox-extractor")}")
+        ssh.writeFile(cfg, Torrents.helperPath(home), Torrents.HELPER_SCRIPT)
+        val r = ssh.exec(cfg, Torrents.findCommand(home, paths))
+        return Torrents.parseLookup(r.out, r.err)
     }
 
     /** Points rTorrent at the new location of moved/renamed data. Returns a note for the message. */
@@ -401,7 +423,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         newPathFor: (String) -> String?,
     ): String {
         val moves = torrents.mapNotNull { t -> newPathFor(t.path)?.let { t.hash to it } }
-        if (moves.isEmpty()) return ""
+        if (moves.isEmpty()) return if (torrents.isEmpty()) "" else " (couldn't update rTorrent: path didn't match)"
         return try {
             val r = ssh.exec(cfg, Torrents.relocateCommand(ssh.home, moves))
             val res = Torrents.parse(r.out, r.err)

@@ -2,7 +2,11 @@ package com.gainzgoblin.whatboxextractor
 
 import org.json.JSONObject
 
+/** [path] is where the torrent's data is, written the same way as the path the app asked about. */
 data class TorrentMatch(val hash: String, val name: String, val path: String)
+
+/** [whole]: torrents that move with the items. [inside]: torrents the items are only a part of. */
+data class TorrentLookup(val whole: List<TorrentMatch>, val inside: List<TorrentMatch>)
 
 /**
  * Talks to rTorrent through its local SCGI socket on the seedbox, using a small Python
@@ -24,7 +28,9 @@ object Torrents {
             moves.joinToString(" ") { shQuote(it.first) + " " + shQuote(it.second) }
 
     /** Parses the helper's JSON output. Throws with a readable message on failure. */
-    fun parse(out: String, err: String): List<TorrentMatch> {
+    fun parse(out: String, err: String): List<TorrentMatch> = parseLookup(out, err).whole
+
+    fun parseLookup(out: String, err: String): TorrentLookup {
         val line = out.lines().lastOrNull { it.trim().startsWith("{") }
             ?: throw IllegalStateException(
                 if (err.contains("python3", true) && err.contains("not found", true)) "python3 isn't available on the server"
@@ -32,11 +38,14 @@ object Torrents {
             )
         val json = JSONObject(line)
         if (!json.optBoolean("ok")) throw IllegalStateException(json.optString("error", "rTorrent helper failed"))
-        val arr = json.optJSONArray("torrents") ?: return emptyList()
-        return (0 until arr.length()).map {
-            val o = arr.getJSONObject(it)
-            TorrentMatch(o.getString("hash"), o.optString("name"), o.optString("path"))
+        fun read(key: String): List<TorrentMatch> {
+            val arr = json.optJSONArray(key) ?: return emptyList()
+            return (0 until arr.length()).map {
+                val o = arr.getJSONObject(it)
+                TorrentMatch(o.getString("hash"), o.optString("name"), o.optString("path"))
+            }
         }
+        return TorrentLookup(read("torrents"), read("inside"))
     }
 
     val HELPER_SCRIPT = """
@@ -117,22 +126,29 @@ def variants(p):
 def find(sock, targets):
     rows = call(sock, "d.multicall2", "", "main",
                 "d.hash=", "d.name=", "d.base_path=", "d.directory=", "d.is_multi_file=")
-    tv = [variants(t) for t in targets]
-    res = []
+    # rTorrent may know a folder as /home/user/... while the app sees /mnt/disk/user/...
+    # Compare all spellings, but answer using the spelling the app asked with.
+    tv = [(os.path.normpath(t), variants(t)) for t in targets]
+    whole, inside = [], []
     for h, name, base, d, multi in rows:
         data = base or (d if multi else os.path.join(d, name))
         if not data:
             continue
         pv = variants(data)
-        hit = False
-        for ts in tv:
+        hit = None
+        part = False
+        for asked, ts in tv:
             for t in ts:
                 for p in pv:
                     if p == t or p.startswith(t.rstrip("/") + "/"):
-                        hit = True
+                        hit = asked + p[len(t.rstrip("/")):]
+                    elif t.startswith(p.rstrip("/") + "/"):
+                        part = True
         if hit:
-            res.append({"hash": h, "name": name, "path": os.path.normpath(data)})
-    return res
+            whole.append({"hash": h, "name": name, "path": hit})
+        elif part:
+            inside.append({"hash": h, "name": name, "path": os.path.normpath(data)})
+    return whole, inside
 
 
 def remove(sock, hashes):
@@ -168,19 +184,19 @@ def relocate(sock, args):
                 call(sock, m, h)
             except Exception:
                 pass
-        if multi:
-            call(sock, "d.directory_base.set", h, new_path)
-        elif os.path.basename(new_path) != call(sock, "d.name", h):
-            # rTorrent can't follow a single-file torrent whose file was renamed.
+        skipped = False
+        try:
+            if multi:
+                call(sock, "d.directory_base.set", h, new_path)
+            elif os.path.basename(new_path) != call(sock, "d.name", h):
+                # rTorrent can't follow a single-file torrent whose file was renamed.
+                skipped = True
+            else:
+                call(sock, "d.directory.set", h, os.path.dirname(new_path))
+        finally:
             if active:
                 call(sock, "d.start", h)
-            done.append({"hash": h, "name": "SKIPPED", "path": new_path})
-            continue
-        else:
-            call(sock, "d.directory.set", h, os.path.dirname(new_path))
-        if active:
-            call(sock, "d.start", h)
-        done.append({"hash": h, "name": "", "path": new_path})
+        done.append({"hash": h, "name": "SKIPPED" if skipped else "", "path": new_path})
     return done
 
 
@@ -193,15 +209,16 @@ def main():
         print(json.dumps({"ok": False, "error": "Couldn't reach rTorrent. Is it running?"}))
         return
     try:
+        inside = []
         if sys.argv[1] == "find":
-            out = find(sock, sys.argv[2:])
+            out, inside = find(sock, sys.argv[2:])
         elif sys.argv[1] == "relocate":
             out = relocate(sock, sys.argv[2:])
         elif sys.argv[1] == "remove":
             out = remove(sock, sys.argv[2:])
         else:
             raise ValueError("unknown command")
-        print(json.dumps({"ok": True, "torrents": out}))
+        print(json.dumps({"ok": True, "torrents": out, "inside": inside}))
     except Exception as e:
         print(json.dumps({"ok": False, "error": "rTorrent: %s" % e}))
 
