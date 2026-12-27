@@ -24,7 +24,10 @@ data class JobState(
     val finished: Boolean = false,
     val success: Boolean = false,
     val hidden: Boolean = false,
-)
+    val copying: Boolean = false,
+) {
+    val verb: String get() = if (copying) "Copying" else "Extracting"
+}
 
 /** A move waiting for the user's answer about rTorrent. */
 data class PendingMove(
@@ -156,6 +159,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Selected items that can be moved into the folder being viewed. */
     val movableHere: List<RemoteFile>
         get() = selected.values.filter { canMoveInto(it, path) }
+
+    /** Copying into the same folder is fine (makes a duplicate); a folder can't go inside itself. */
+    val copyableHere: List<RemoteFile>
+        get() = selected.values.filter { path.isNotEmpty() && path != it.path && !path.startsWith(it.path + "/") }
+
+    fun selectForCopy(f: RemoteFile) {
+        selected = mapOf(f.path to f)
+        message = "Open the folder you want, then tap Copy here."
+    }
 
     private fun canMoveInto(f: RemoteFile, dest: String): Boolean =
         dest.isNotEmpty() && parentOf(f.path) != dest && dest != f.path && !dest.startsWith(f.path + "/")
@@ -537,7 +549,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         confirm = null
         clearSelection()
         if (job?.finished == false) {
-            message = "Wait for the current extraction to finish."
+            message = "Wait for the current job to finish."
             return
         }
         val names = list.map { it.name }.filter { Archives.kind(it) != null }
@@ -549,19 +561,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val dir = path
         val into = intoFolder
         val delete = deleteAfter
-        job = JobState(label, dir, "")
+        launchJob(cfg, label, dir, copying = false) { jobDir -> Archives.buildScript(dir, names, into, delete, jobDir) }
+    }
+
+    fun copyHere() {
+        val items = copyableHere
+        if (items.isEmpty()) return
+        if (job?.finished == false) {
+            message = "Wait for the current job to finish."
+            return
+        }
+        val dest = path
+        clearSelection()
+        val label = if (items.size == 1) items[0].name else "${items.size} items"
+        launchJob(config, label, dest, copying = true) { jobDir -> Archives.buildCopyScript(items, dest, jobDir) }
+    }
+
+    /** Runs a script on the server in the background and follows its progress. */
+    private fun launchJob(cfg: ServerConfig, label: String, dir: String, copying: Boolean, script: (String) -> String) {
+        job = JobState(label, dir, "", copying = copying)
         viewModelScope.launch {
             try {
                 // Connect first so we know the home folder.
                 ssh.list(cfg, dir)
                 val jobDir = ssh.home.trimEnd('/') + "/.whatbox-extractor/jobs/" + System.currentTimeMillis()
-                val script = Archives.buildScript(dir, names, into, delete, jobDir)
                 ssh.exec(cfg, "mkdir -p ${shQuote(jobDir)}")
-                ssh.writeFile(cfg, "$jobDir/run.sh", script)
+                ssh.writeFile(cfg, "$jobDir/run.sh", script(jobDir))
                 val start = ssh.exec(cfg, "cd ${shQuote(jobDir)} && nohup sh run.sh > log 2>&1 < /dev/null &")
-                if (start.code != 0) throw IllegalStateException(start.err.ifBlank { "Couldn't start extraction" })
-                prefs.activeJob = listOf(jobDir, dir, label).joinToString("\n")
-                job = job?.copy(jobDir = jobDir, status = "Extracting…")
+                if (start.code != 0) throw IllegalStateException(start.err.ifBlank { "Couldn't start the job" })
+                prefs.activeJob = listOf(jobDir, dir, label, if (copying) "copy" else "extract").joinToString("\n")
+                job = job?.let { it.copy(jobDir = jobDir, status = "${it.verb}…") }
                 poll()
             } catch (e: CancellationException) {
                 throw e
@@ -573,11 +602,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun resumeJob() {
         val parts = prefs.activeJob?.split("\n") ?: return
-        if (parts.size != 3) {
+        if (parts.size < 3) {
             prefs.activeJob = null
             return
         }
-        job = JobState(name = parts[2], dir = parts[1], jobDir = parts[0], status = "Checking…")
+        job = JobState(name = parts[2], dir = parts[1], jobDir = parts[0], status = "Checking…", copying = parts.getOrNull(3) == "copy")
         poll()
     }
 
@@ -592,12 +621,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     val r = ssh.exec(config, Archives.pollCommand(j.jobDir))
                     failures = 0
                     if (r.out.contains("@@GONE@@")) {
-                        finishJob(null, "Lost track of this extraction. Refresh the folder to see if it worked.")
+                        finishJob(null, "Lost track of this job. Refresh the folder to see if it worked.")
                         break
                     }
                     val raw = r.out.substringBefore("@@EXIT@@")
                     val exit = r.out.substringAfter("@@EXIT@@", "").trim().toIntOrNull()
-                    job = job?.copy(log = Archives.cleanLog(raw), percent = Archives.lastPercent(raw), status = "Extracting…")
+                    job = job?.copy(log = Archives.cleanLog(raw), percent = Archives.lastPercent(raw), status = "${j.verb}…")
                     if (exit != null) {
                         finishJob(exit, null)
                         break
@@ -606,7 +635,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     throw e
                 } catch (e: Exception) {
                     failures++
-                    job = job?.copy(status = "Connection lost, retrying… (the server keeps extracting)")
+                    job = job?.copy(status = "Connection lost, retrying… (the server keeps working)")
                 }
                 delay(if (failures > 0) 3000L else 1000L)
             }
@@ -620,7 +649,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             finished = true,
             success = ok,
             percent = if (ok) 100 else j.percent,
-            status = if (ok) "Done!" else "Extraction failed",
+            status = if (ok) "Done!" else if (j.copying) "Copy failed" else "Extraction failed",
             log = if (note != null) note else j.log,
             hidden = false,
         )

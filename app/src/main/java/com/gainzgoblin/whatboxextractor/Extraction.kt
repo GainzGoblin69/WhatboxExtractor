@@ -144,6 +144,53 @@ object Archives {
         )
     }
 
+    /**
+     * Background copy script. Nothing is overwritten or deleted: if a name is taken, the copy
+     * becomes "name (copy).ext", and a copy that fails part-way is renamed to "….incomplete".
+     */
+    fun buildCopyScript(items: List<RemoteFile>, dest: String, jobDir: String): String {
+        val sb = StringBuilder()
+        fun l(s: String) = sb.append(s).append('\n')
+        val exitTmp = shQuote("$jobDir/exit.tmp")
+        val exitFile = shQuote("$jobDir/exit")
+        l("#!/bin/sh")
+        l("finish() { echo \"\$1\" > $exitTmp; mv -f $exitTmp $exitFile; exit \"\$1\"; }")
+        l("size() { du -sk -- \"\$1\" 2>/dev/null | cut -f1; }")
+        l("cd ${shQuote(dest)} || { echo 'Could not open the folder'; finish 1; }")
+        l("failed=0; total=0; base=0")
+        items.forEach { l("k=\$(size ${shQuote(it.path)}); total=\$((total + \${k:-0}))") }
+        l("[ \"\$total\" -gt 0 ] || total=1")
+        l("copy() {")
+        l("  T=\"\$2\$3\"; n=1")
+        l("  while [ -e \"./\$T\" ] || [ -L \"./\$T\" ]; do")
+        l("    if [ \"\$n\" -eq 1 ]; then T=\"\$2 (copy)\$3\"; else T=\"\$2 (copy \$n)\$3\"; fi")
+        l("    n=\$((n + 1))")
+        l("  done")
+        l("  echo \"Copying \$T\"")
+        l("  cp -a -- \"\$1\" \"./\$T\" &")
+        l("  pid=\$!")
+        l("  while kill -0 \"\$pid\" 2>/dev/null; do")
+        l("    k=\$(size \"./\$T\"); p=\$(( (base + \${k:-0}) * 100 / total ))")
+        l("    [ \"\$p\" -gt 99 ] && p=99")
+        l("    echo \"\$p%\"")
+        l("    sleep 1")
+        l("  done")
+        l("  if wait \"\$pid\"; then")
+        l("    k=\$(size \"./\$T\"); base=\$((base + \${k:-0})); echo \"Finished \$T\"")
+        l("  else")
+        l("    [ -e \"./\$T\" ] && mv -n -- \"./\$T\" \"./\$T.incomplete\"")
+        l("    echo \"FAILED \$T\"; failed=\$((failed + 1))")
+        l("  fi")
+        l("}")
+        items.forEach { f ->
+            val dot = if (f.isDir) -1 else f.name.lastIndexOf('.')
+            val stem = if (dot > 0) f.name.substring(0, dot) else f.name
+            l("copy ${shQuote(f.path)} ${shQuote(stem)} ${shQuote(f.name.removePrefix(stem))}")
+        }
+        l("if [ \"\$failed\" -eq 0 ]; then echo 'Done!'; finish 0; else echo \"\$failed item(s) failed\"; finish 1; fi")
+        return sb.toString()
+    }
+
     fun pollCommand(jobDir: String) =
         "cd ${shQuote(jobDir)} 2>/dev/null || { echo '@@GONE@@'; exit 0; }; " +
             "tail -c 8000 log 2>/dev/null; echo; echo '@@EXIT@@'; cat exit 2>/dev/null"

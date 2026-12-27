@@ -311,6 +311,7 @@ fun FileRow(
 fun SelectionBottomBar(vm: MainViewModel) {
     val sel = vm.selectedFiles
     val here = vm.movableHere
+    val copyable = vm.copyableHere
     val extractable = sel.any { !it.isDir && Archives.kind(it.name) != null && parentOf(it.path) == vm.path }
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -335,7 +336,7 @@ fun SelectionBottomBar(vm: MainViewModel) {
             }
             if (sel.isNotEmpty() && here.isEmpty()) {
                 Text(
-                    "Open another folder, then tap Move here.",
+                    "To move or copy, open the folder you want first.",
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(start = 12.dp, bottom = 4.dp),
                 )
@@ -352,8 +353,20 @@ fun SelectionBottomBar(vm: MainViewModel) {
                 if (extractable) {
                     OutlinedButton(onClick = { vm.extractSelected() }, enabled = !vm.moving) { Text("Extract") }
                 }
-                Spacer(Modifier.weight(1f))
-                Button(onClick = { vm.moveHere() }, enabled = here.isNotEmpty() && !vm.moving) {
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(
+                    onClick = { vm.copyHere() },
+                    enabled = copyable.isNotEmpty() && !vm.moving,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (copyable.size == sel.size || copyable.isEmpty()) "Copy here" else "Copy ${copyable.size} here")
+                }
+                Button(
+                    onClick = { vm.moveHere() },
+                    enabled = here.isNotEmpty() && !vm.moving,
+                    modifier = Modifier.weight(1f),
+                ) {
                     if (vm.moving) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
@@ -493,7 +506,7 @@ fun JobBanner(vm: MainViewModel, j: JobState) {
     ) {
         val pct = j.percent?.let { " $it%" } ?: ""
         Text(
-            "Extracting ${j.name}…$pct  (tap to view)",
+            "${j.verb} ${j.name}…$pct  (tap to view)",
             Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -739,6 +752,10 @@ fun FileOptionsDialog(vm: MainViewModel, f: RemoteFile) {
             Row {
                 TextButton(onClick = {
                     vm.fileOptions = null
+                    vm.selectForCopy(f)
+                }) { Text("Copy") }
+                TextButton(onClick = {
+                    vm.fileOptions = null
                     vm.renaming = f
                 }) { Text("Rename") }
                 TextButton(onClick = {
@@ -793,8 +810,9 @@ fun RenameDialog(vm: MainViewModel, f: RemoteFile) {
 @Composable
 fun JobDialog(vm: MainViewModel, j: JobState) {
     val title = when {
-        !j.finished -> "Extracting…"
-        j.success -> "Extracted ✓"
+        !j.finished -> "${j.verb}…"
+        j.success -> if (j.copying) "Copied ✓" else "Extracted ✓"
+        j.copying -> "Copy failed"
         else -> "Extraction failed"
     }
     AlertDialog(
