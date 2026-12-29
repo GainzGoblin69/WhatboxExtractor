@@ -292,9 +292,8 @@ fun FileRow(
         },
         supportingContent = { Text(sub) },
         leadingContent = {
-            if (selecting) {
-                Checkbox(checked = selected, onCheckedChange = { onLongClick() })
-            } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (selecting) Checkbox(checked = selected, onCheckedChange = { onLongClick() })
                 Text(icon, fontSize = 26.sp)
             }
         },
